@@ -1206,19 +1206,22 @@ class SolverStyle3D(SolverBase):
             self._set_module_options(
                 {"deterministic": effective_deterministic, "deterministic_max_records": 0}, module=module
             )
-        # Only the dynamic candidate loops need an explicit bound. Keeping them
-        # in unique modules avoids inflating the body-contact scatter buffers.
-        for kernel in (
-            collision_kernels.handle_vertex_triangle_contacts_kernel,
-            collision_kernels.handle_edge_edge_contacts_kernel,
-            collision_kernels.solve_untangling_kernel,
+        # Keep the dynamic loops in unique modules to avoid inflating other
+        # scatter buffers. Row zero stores counts. Assembly updates up to three
+        # face vertices per candidate plus the two edge endpoints. The strided
+        # product scatters up to five vertices per stencil, one stencil per row.
+        rows = Collision._BROAD_PHASE_BUFFER_ROWS - 1
+        assembly_records = 3 * rows + 2
+        for kernel, records in (
+            (collision_kernels.handle_vertex_triangle_contacts_kernel, assembly_records),
+            (collision_kernels.handle_edge_edge_contacts_kernel, assembly_records),
+            (collision_kernels.solve_untangling_kernel, assembly_records),
+            (collision_kernels.hessian_contact_off_diagonal_multiply_kernel, 5 * rows),
         ):
             self._set_module_options(
                 {
                     "deterministic": effective_deterministic,
-                    # Untangling emits three face updates per candidate and two final
-                    # edge updates per output array; buffer row zero stores the count.
-                    "deterministic_max_records": 3 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1) + 2
+                    "deterministic_max_records": records
                     if effective_deterministic != wp.DeterministicMode.NOT_GUARANTEED
                     else 0,
                 },

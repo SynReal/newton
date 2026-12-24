@@ -3,6 +3,7 @@
 
 import warp as wp
 
+from newton._src.core.types import vec5
 from newton._src.sim import ShapeFrictionMode
 from newton._src.solvers.solver import contact_friction_mode
 from newton._src.solvers.vbd.rigid_vbd_kernels import evaluate_body_particle_contact
@@ -43,29 +44,51 @@ def hessian_multiply_kernel(
     Hx[tid] = hessian_diags[tid] * x[tid]
 
 
-@wp.kernel
+_vec5i = wp.types.vector(length=5, dtype=wp.int32)
+
+
+@wp.struct
+class MeshContactStencil:
+    # The fifth vertex is only used for edge-face contacts.
+    indices: _vec5i
+    weights: vec5
+    hessian: wp.mat33
+
+
+@wp.func
+def _store_stencil(
+    count: wp.array[int],
+    stencils: wp.array[MeshContactStencil],
+    indices: _vec5i,
+    weights: vec5,
+    hessian: wp.mat33,
+):
+    stencil = MeshContactStencil()
+    stencil.indices = indices
+    stencil.weights = weights
+    stencil.hessian = hessian
+    stencils[wp.atomic_add(count, 0, 1)] = stencil
+
+
+@wp.kernel(module="unique")
 def hessian_contact_off_diagonal_multiply_kernel(
-    vertex_count: int,
-    active: wp.array2d[int],
-    indices: wp.array3d[int],
-    weights: wp.array3d[float],
-    hessians: wp.array2d[wp.mat33],
+    stride: int,
+    count: wp.array[int],
+    stencils: wp.array[MeshContactStencil],
     x: wp.array[wp.vec3],
     # outputs
-    Hx: wp.array[wp.vec3],  # H*x
+    Hx: wp.array[wp.vec3],
 ):
     """Add H_ij = w_i w_j H for distinct vertices without duplicating diagonal blocks."""
-    slot, owner = wp.tid()
-    if active[slot, owner] == 0:
-        return
-
-    hessian = hessians[slot, owner]
-    for i in range(vertex_count):
-        relative = wp.vec3(0.0)
-        for j in range(vertex_count):
-            if i != j:
-                relative += weights[slot, owner, j] * x[indices[slot, owner, j]]
-        wp.atomic_add(Hx, indices[slot, owner, i], weights[slot, owner, i] * (hessian * relative))
+    for slot in range(wp.tid(), count[0], stride):
+        contact = stencils[slot]
+        for i in range(5):
+            if contact.indices[i] >= 0:
+                relative = wp.vec3(0.0)
+                for j in range(5):
+                    if i != j and contact.indices[j] >= 0:
+                        relative += contact.weights[j] * x[contact.indices[j]]
+                wp.atomic_add(Hx, contact.indices[i], contact.weights[i] * (contact.hessian * relative))
 
 
 @wp.kernel
@@ -159,10 +182,8 @@ def handle_vertex_triangle_contacts_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
-    contact_stencil_active: wp.array2d[int],
-    contact_stencil_indices: wp.array3d[int],
-    contact_stencil_weights: wp.array3d[float],
-    contact_stencil_hessians: wp.array2d[wp.mat33],
+    contact_stencil_count: wp.array[int],
+    contact_stencils: wp.array[MeshContactStencil],
 ):
     vid = wp.tid()
 
@@ -195,17 +216,14 @@ def handle_vertex_triangle_contacts_kernel(
         force = stiff * tri_normal * (thickness - wp.abs(dist)) * wp.sign(dist)
         hess = stiff * wp.outer(tri_normal, tri_normal)
 
-        if contact_stencil_active:
-            contact_stencil_indices[i, vid, 0] = vid
-            contact_stencil_indices[i, vid, 1] = face[0]
-            contact_stencil_indices[i, vid, 2] = face[1]
-            contact_stencil_indices[i, vid, 3] = face[2]
-            contact_stencil_weights[i, vid, 0] = 1.0
-            contact_stencil_weights[i, vid, 1] = -bary_coord[0]
-            contact_stencil_weights[i, vid, 2] = -bary_coord[1]
-            contact_stencil_weights[i, vid, 3] = -bary_coord[2]
-            contact_stencil_hessians[i, vid] = hess
-            contact_stencil_active[i, vid] = 1
+        if contact_stencils:
+            _store_stencil(
+                contact_stencil_count,
+                contact_stencils,
+                _vec5i(vid, face[0], face[1], face[2], -1),
+                vec5(1.0, -bary_coord[0], -bary_coord[1], -bary_coord[2], 0.0),
+                hess,
+            )
 
         force0 += force
         wp.atomic_add(forces, face[0], -force * bary_coord[0])
@@ -234,10 +252,8 @@ def handle_edge_edge_contacts_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
-    contact_stencil_active: wp.array2d[int],
-    contact_stencil_indices: wp.array3d[int],
-    contact_stencil_weights: wp.array3d[float],
-    contact_stencil_hessians: wp.array2d[wp.mat33],
+    contact_stencil_count: wp.array[int],
+    contact_stencils: wp.array[MeshContactStencil],
 ):
     eid = wp.tid()
     edge0 = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[eid, 0], edge_indices[eid, 1])
@@ -290,17 +306,14 @@ def handle_edge_edge_contacts_kernel(
             force = stiff * dir * (limited_thickness - dist)
             hess = stiff * wp.outer(dir, dir)
 
-            if contact_stencil_active:
-                contact_stencil_indices[i, eid, 0] = edge0[0]
-                contact_stencil_indices[i, eid, 1] = edge0[1]
-                contact_stencil_indices[i, eid, 2] = edge1[0]
-                contact_stencil_indices[i, eid, 3] = edge1[1]
-                contact_stencil_weights[i, eid, 0] = 1.0 - s
-                contact_stencil_weights[i, eid, 1] = s
-                contact_stencil_weights[i, eid, 2] = -(1.0 - t)
-                contact_stencil_weights[i, eid, 3] = -t
-                contact_stencil_hessians[i, eid] = hess
-                contact_stencil_active[i, eid] = 1
+            if contact_stencils:
+                _store_stencil(
+                    contact_stencil_count,
+                    contact_stencils,
+                    _vec5i(edge0[0], edge0[1], edge1[0], edge1[1], -1),
+                    vec5(1.0 - s, s, -(1.0 - t), -t, 0.0),
+                    hess,
+                )
 
             force0 += force * (1.0 - s)
             force1 += force * s
@@ -349,10 +362,8 @@ def solve_untangling_kernel(
     # outputs
     forces: wp.array[wp.vec3],
     hessian_diags: wp.array[wp.mat33],
-    contact_stencil_active: wp.array2d[int],
-    contact_stencil_indices: wp.array3d[int],
-    contact_stencil_weights: wp.array3d[float],
-    contact_stencil_hessians: wp.array2d[wp.mat33],
+    contact_stencil_count: wp.array[int],
+    contact_stencils: wp.array[MeshContactStencil],
 ):
     eid = wp.tid()
     edge = wp.vec4i(edge_indices[eid, 2], edge_indices[eid, 3], edge_indices[eid, 0], edge_indices[eid, 1])
@@ -438,19 +449,14 @@ def solve_untangling_kernel(
         hess = stiff * wp.outer(G, G)
         edge_bary = wp.vec2(d2, d1) / (d1 + d2)
 
-        if contact_stencil_active:
-            contact_stencil_indices[i, eid, 0] = edge[0]
-            contact_stencil_indices[i, eid, 1] = edge[1]
-            contact_stencil_indices[i, eid, 2] = face[0]
-            contact_stencil_indices[i, eid, 3] = face[1]
-            contact_stencil_indices[i, eid, 4] = face[2]
-            contact_stencil_weights[i, eid, 0] = edge_bary[0]
-            contact_stencil_weights[i, eid, 1] = edge_bary[1]
-            contact_stencil_weights[i, eid, 2] = -bary_coord[0]
-            contact_stencil_weights[i, eid, 3] = -bary_coord[1]
-            contact_stencil_weights[i, eid, 4] = -bary_coord[2]
-            contact_stencil_hessians[i, eid] = hess
-            contact_stencil_active[i, eid] = 1
+        if contact_stencils:
+            _store_stencil(
+                contact_stencil_count,
+                contact_stencils,
+                _vec5i(edge[0], edge[1], face[0], face[1], face[2]),
+                vec5(edge_bary[0], edge_bary[1], -bary_coord[0], -bary_coord[1], -bary_coord[2]),
+                hess,
+            )
 
         force0 += force * edge_bary[0]
         force1 += force * edge_bary[1]

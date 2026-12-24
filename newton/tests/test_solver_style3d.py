@@ -389,6 +389,10 @@ class TestSolverStyle3D(unittest.TestCase):
             (affine_body_kernels, 0),
             (contact_kernels, 0),
             (collision_kernels.eval_body_contact_kernel.module, 0),
+            (
+                collision_kernels.hessian_contact_off_diagonal_multiply_kernel.module,
+                5 * (Collision._BROAD_PHASE_BUFFER_ROWS - 1),
+            ),
             (collision_kernels.handle_vertex_triangle_contacts_kernel.module, expected_records),
             (collision_kernels.handle_edge_edge_contacts_kernel.module, expected_records),
             (collision_kernels.solve_untangling_kernel.module, expected_records),
@@ -1346,6 +1350,93 @@ def test_rigid_contact_linear_system(test, device):
     # A smaller buffer must also clear tangents outside the new capacity.
     solver.step(state_in, state_out, None, newton.Contacts(1, 0, device=device), dt)
     np.testing.assert_array_equal(solver._matrix_free_multiply(probe_wp).numpy(), 0.0)
+
+
+def test_mesh_contact_products(test, device):
+    """Check the three self-contact stencils against dense products, including clearing during replay."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+    newton.solvers.style3d.add_cloth_mesh(
+        builder,
+        pos=(0.0, 0.0, 0.0),
+        rot=wp.quat_identity(),
+        vel=(0.0, 0.0, 0.0),
+        vertices=(
+            (-0.5, -0.5, 0.0),
+            (0.5, -0.5, 0.0),
+            (0.0, 0.5, 0.0),
+            (0.0, 0.0, 0.002),
+            (0.0, -1.0, 0.002),
+            (0.25, 0.0, -0.002),
+        ),
+        indices=(0, 1, 2, 3, 4, 5),
+        density=1.0,
+    )
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverStyle3D(model)
+    collision = solver.collision
+    collision.enable_contact_off_diagonal = True
+    edges = {tuple(sorted(e[2:])): i for i, e in enumerate(model.edge_indices.numpy())}
+    probe = np.random.default_rng(19).standard_normal((6, 3)).astype(np.float32)
+    x = wp.array(probe, dtype=wp.vec3, device=device)
+    product, forces = wp.empty_like(x), wp.empty_like(x)
+    stiffness = wp.ones(6, dtype=float, device=device)
+
+    def evaluate():
+        forces.zero_()
+        collision.accumulate_contact_force(
+            0.01, 0, None, None, None, None, model.particle_q, forces, model.particle_q, stiffness
+        )
+        collision.hessian_multiply(x, product)
+
+    # Isolate a vertex above face 0, two edges closest at their midpoints,
+    # and an edge piercing the same face. Each contributes (w w^T) times a 3x3 block.
+    cases = (
+        (collision.broad_phase_vf, 3, 0, [-0.25, -0.25, -0.5, 1.0, 0.0, 0.0]),
+        (collision.broad_phase_ee, edges[0, 1], edges[3, 4], [0.5, 0.5, 0.0, -0.5, -0.5, 0.0]),
+        (collision.broad_phase_ef, edges[3, 5], 0, [-0.125, -0.375, -0.5, 0.5, 0.0, 0.5]),
+    )
+    for candidates, _, _, _ in cases:
+        candidates.zero_()
+    graph = None
+    if wp.get_device(device).is_cuda:
+        with wp.ScopedCapture(device=device) as capture:
+            evaluate()
+        graph = capture.graph
+
+    def run_product():
+        if graph is None:
+            evaluate()
+        else:
+            wp.capture_launch(graph)
+        return product.numpy()
+
+    combined = np.zeros(probe.size)
+    for candidates, owner, other, weights in cases:
+        rows = np.zeros(candidates.shape, dtype=np.int32)
+        rows[:2, owner] = (1, other)
+        candidates.assign(rows)
+        actual = run_product()
+        index = np.argmax(np.abs(weights))
+        hessian = collision.contact_hessian_diagonal().numpy()[index] / weights[index] ** 2
+        test.assertGreater(np.linalg.norm(hessian), 0.0)
+        expected = np.kron(np.outer(weights, weights), hessian) @ probe.ravel()
+        np.testing.assert_allclose(actual.ravel(), expected, rtol=2e-5, atol=1e-6)
+        combined += expected
+        candidates.zero_()
+
+    # Fill a column of each buffer with repeated contacts to exercise more
+    # stencils than launch threads without constructing a large cloth.
+    copies = collision.broad_phase_vf.shape[0] - 1
+    for candidates, owner, other, _ in cases:
+        rows = np.zeros(candidates.shape, dtype=np.int32)
+        rows[0, owner] = copies
+        rows[1:, owner] = other
+        candidates.assign(rows)
+    np.testing.assert_allclose(run_product().ravel(), copies * combined, rtol=2e-5, atol=1e-5)
+    for candidates, _, _, _ in cases:
+        candidates.zero_()
+    np.testing.assert_array_equal(run_product(), 0.0)
 
 
 def test_soft_contact_linear_system(test, device):
@@ -3134,6 +3225,15 @@ add_function_test(
     TestSolverStyle3D,
     "test_affine_augmented_lagrangian_multipliers",
     test_affine_augmented_lagrangian_multipliers,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_mesh_contact_products",
+    test_mesh_contact_products,
     devices=devices,
     check_output=False,
 )

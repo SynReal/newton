@@ -6,6 +6,7 @@ import warp as wp
 from newton import Contacts, Model
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
 from newton._src.solvers.style3d.collision.kernels import (
+    MeshContactStencil,
     eval_body_contact_kernel,
     handle_edge_edge_contacts_kernel,
     handle_vertex_triangle_contacts_kernel,
@@ -55,32 +56,28 @@ class Collision:
         )
 
         self.contact_hessian_diags = wp.zeros(model.particle_count, dtype=wp.mat33, device=self.model.device)
-        self._mesh_contact_hessian_stencils = ()
+        self._stencil_count = None
+        self._stencils = None
         self.edge_bvh.build(model.particle_q, self.model.edge_indices, self.radius)
         self.tri_bvh.build(model.particle_q, self.model.tri_indices, self.radius)
 
     @property
     def enable_contact_off_diagonal(self) -> bool:
         """Include cross-vertex mesh-contact blocks in PCG (default False)."""
-        return bool(self._mesh_contact_hessian_stencils)
+        return self._stencils is not None
 
     @enable_contact_off_diagonal.setter
     def enable_contact_off_diagonal(self, enabled: bool):
         if not enabled:
-            self._mesh_contact_hessian_stencils = ()
-        elif not self._mesh_contact_hessian_stencils:
-            stencils = []
-            for candidates, width in ((self.broad_phase_vf, 4), (self.broad_phase_ee, 4), (self.broad_phase_ef, 5)):
-                shape = (candidates.shape[0] - 1, candidates.shape[1])  # slot[0]:counts
-                stencils.append(
-                    (
-                        wp.zeros(shape, dtype=int, device=self.model.device),  # active:[slot,owner]
-                        wp.empty((*shape, width), dtype=int, device=self.model.device),  # indices:[slot,owner,:]
-                        wp.empty((*shape, width), dtype=float, device=self.model.device),  # weights:[slot,owner,:]
-                        wp.empty(shape, dtype=wp.mat33, device=self.model.device),  # distances:[slot,owner,:]
-                    )
-                )
-            self._mesh_contact_hessian_stencils = tuple(stencils)
+            self._stencil_count = None
+            self._stencils = None
+        elif self._stencils is None:
+            # Each candidate produces at most one stencil. Reserve the full
+            # capacity but only visit the active prefix during PCG iterations.
+            self._stencil_threads = self.model.particle_count + 2 * self.model.edge_count
+            capacity = (self._BROAD_PHASE_BUFFER_ROWS - 1) * self._stencil_threads
+            self._stencil_count = wp.zeros(1, dtype=int, device=self.model.device)
+            self._stencils = wp.empty(capacity, dtype=MeshContactStencil, device=self.model.device)
 
     def rebuild_bvh(self, pos: wp.array[wp.vec3]):
         """
@@ -188,14 +185,9 @@ class Collision:
         thickness = 2.0 * self.radius
         self.contact_hessian_diags.zero_()
 
-        ### Ordered as VF, EE, EF; each stencil is (active, indices, weights, hessians).
-        ## vf = (vf_active, vf_indices, vf_weights, vf_hessians)
-        ## ee = (ee_active, ee_indices, ee_weights, ee_hessians)
-        ## ef = (ef_active, ef_indices, ef_weights, ef_hessians)
-        ## Use None placeholders when off-diagonal contacts are disabled.
-        vf, ee, ef = self._mesh_contact_hessian_stencils or ((None,) * 4,) * 3
-        for active, _, _, _ in self._mesh_contact_hessian_stencils:
-            active.zero_()
+        if self.enable_contact_off_diagonal:
+            self._stencil_count.zero_()
+        outputs = [particle_forces, self.contact_hessian_diags, self._stencil_count, self._stencils]
 
         if self.stiff_vf > 0:
             wp.launch(
@@ -209,7 +201,7 @@ class Collision:
                     self.broad_phase_vf,
                     particle_stiff,
                 ],
-                outputs=[particle_forces, self.contact_hessian_diags, *vf],
+                outputs=outputs,
                 device=self.model.device,
             )
 
@@ -225,7 +217,7 @@ class Collision:
                     self.broad_phase_ee,
                     particle_stiff,
                 ],
-                outputs=[particle_forces, self.contact_hessian_diags, *ee],
+                outputs=outputs,
                 device=self.model.device,
             )
 
@@ -242,7 +234,7 @@ class Collision:
                     self.broad_phase_ef,
                     particle_stiff,
                 ],
-                outputs=[particle_forces, self.contact_hessian_diags, *ef],
+                outputs=outputs,
                 device=self.model.device,
             )
 
@@ -329,17 +321,11 @@ class Collision:
             outputs=[Hx],
             device=self.model.device,
         )
-        if not self.enable_contact_off_diagonal:
-            return
-        for stiffness, (active, indices, weights, hessians) in zip(
-            (self.stiff_vf, self.stiff_ee, self.stiff_ef), self._mesh_contact_hessian_stencils, strict=True
-        ):
-            if stiffness <= 0.0:
-                continue
+        if self.enable_contact_off_diagonal:
             wp.launch(
                 hessian_contact_off_diagonal_multiply_kernel,
-                dim=active.shape,
-                inputs=[indices.shape[2], active, indices, weights, hessians, x],
+                dim=self._stencil_threads,
+                inputs=[self._stencil_threads, self._stencil_count, self._stencils, x],
                 outputs=[Hx],
                 device=self.model.device,
             )
