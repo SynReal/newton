@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/images/christmas_sleigh/ride.mp4?raw=true"><strong>Download the film</strong></a> (0:50 · 1080p · 50 fps · 61 MB)
+  <a href="docs/images/christmas_sleigh/ride.mp4?raw=true"><strong>Download the film</strong></a> (0:56 · 1080p · 50 fps · 67 MB)
   &nbsp; · &nbsp; <a href="#run-the-example">Run the example</a>
   &nbsp; · &nbsp; <a href="newton/examples/multiphysics/example_christmas_sleigh.py">View source</a>
 </p>
@@ -15,6 +15,8 @@
 Four Unitree Go2s in antlers pull a sleigh through a snowy village. A Unitree G1 holds the reins with one hand and waves with the other. After the last bend, look back for two long tracks in the snow between the paw prints.
 
 [Newton](https://github.com/newton-physics/newton) simulates the ride with [`SolverStyle3D`](docs/solvers/style3d.rst). The film opens with an offline render set to *Jingle Bells* and cuts to Newton Viewer for a snowball fight.
+
+*P.S. Don’t stop at “Merry Christmas.” 😉*
 
 <p align="center">
   <picture>
