@@ -18,9 +18,13 @@ from .rider import in_seat_frame
 from .sled import SANTA_ASSETS, load_gift, load_sled, tow_points
 from .village import Village, instances, sway_trees, tree_asset, tree_placements
 
-REIN_GRIP = wp.vec3(0.083, -0.018, 0.0)
+# In the left wrist frame, the thumb closes against the fingers around local Z.
+GRIP_CENTER = wp.vec3(0.1075, -0.043, 0.0)
+GRIP_RADIUS = 0.024
+GRIP_TIP = 0.065
+EYE_RADIUS = 0.009
 REIN_RADIUS = 0.006
-REIN_SAG = 0.055
+REIN_SAG = 0.020
 LINE_SEGMENTS = 12
 LINE_OVERLAP = 0.001
 TOW_ROPE = (0.22, 0.055, 0.015)
@@ -54,19 +58,61 @@ def _place(
 
 
 def _line_anchors(has_sled_asset):
-    return tow_points(BOW) if has_sled_asset else BOW[[0, 1, 2, 3, 2, 3]]
+    return tow_points(BOW) if has_sled_asset else BOW.copy()
 
 
-def rein_clearance(sled, hand, cuff, has_sled_asset):
-    """Lower bound on the gap between both reins and the cuff along the hand's forward axis."""
-    # Project the same sagging lines as _lines. Both start at the same grip,
-    # so the nearer of the two anchors gives the smaller projection at every t.
-    axis = np.asarray(wp.quat_rotate(wp.quat(*hand[3:]), wp.vec3(1.0, 0.0, 0.0)))
-    anchors = _line_anchors(has_sled_asset)[4:]
-    end = (sled[:3] - hand[:3]) @ axis + np.min(anchors @ in_seat_frame(sled, axis))
-    t = np.linspace(0.0, 1.0, LINE_SEGMENTS + 1)
-    cord = (1.0 - t) * REIN_GRIP[0] + t * end - 4.0 * REIN_SAG * t * (1.0 - t) * axis[2]
-    return np.min(cord) - np.max((cuff - hand[:3]) @ axis) - REIN_RADIUS - LINE_OVERLAP
+@wp.func
+def _rein_eye(lane: int):
+    side = 0.012 if lane == 0 else -0.012
+    return GRIP_CENTER + wp.vec3(GRIP_TIP + 2.0 * EYE_RADIUS, side, 0.0)
+
+
+@wp.func
+def _rein_bend(a: wp.vec3, b: wp.vec3, sled: wp.transform, rear: wp.transform, lane: int):
+    # Keep a single smooth span. Limit its sag where it passes over the rolled dash.
+    inv = wp.transform_inverse(sled)
+    p = wp.transform_point(inv, a)
+    q = wp.transform_point(inv, b)
+    t = wp.clamp((1.03 - p[0]) / wp.max(q[0] - p[0], 0.01), 0.0, 1.0)
+    clearance = wp.lerp(p[2], q[2], t) - 0.630
+    sag = wp.clamp(clearance / wp.max(4.0 * t * (1.0 - t), 0.1), -0.010, REIN_SAG)
+
+    # Bow inboard only as the rear dog's antlers approach the line on a turn.
+    inv = wp.transform_inverse(rear)
+    p = wp.transform_point(inv, a)
+    q = wp.transform_point(inv, b)
+    t = wp.clamp((0.15 - p[0]) / wp.max(q[0] - p[0], 0.01), 0.0, 1.0)
+    side = -1.0 if lane == 0 else 1.0
+    inset = wp.max(0.0, 0.166 - side * wp.lerp(p[1], q[1], t))
+    return wp.transform_vector(rear, wp.vec3(0.0, side * inset, 0.0)) - wp.vec3(0.0, 0.0, sag)
+
+
+def rein_clearance(sled, dogs, hand, cuff):
+    """Conservative clearance of both sagging reins from the gripping hand and cuff."""
+
+    def pose(q):
+        return wp.transform(wp.vec3(*q[:3]), wp.quat(*q[3:]))
+
+    start = np.asarray([_rein_eye(0), _rein_eye(1)])
+    wrist, bow = pose(hand), pose(sled)
+    ends, bends = [], []
+    for lane in (0, 1):
+        a = wp.transform_point(wrist, _rein_eye(lane))
+        b = wp.transform_point(pose(dogs[lane]), HARNESS)
+        ends.append(b)
+        bends.append(_rein_bend(a, b, bow, pose(dogs[2 + lane]), lane))
+    end = in_seat_frame(hand, np.asarray(ends) - hand[:3])
+    bend = in_seat_frame(hand, np.asarray(bends))
+    t = np.linspace(0.0, 1.0, LINE_SEGMENTS + 1)[:, None, None]
+    cord = (1.0 - t) * start + t * end + 4.0 * t * (1.0 - t) * bend
+    # The closed G1 palm and fingers fit this wrist-local box. A segment can
+    # clear the hand underneath even when it no longer projects forward.
+    sleeve = in_seat_frame(hand, cuff - hand[:3])
+    lo = np.stack((sleeve.min(axis=0), (-0.020, -0.110, -0.046)))
+    hi = np.stack((sleeve.max(axis=0), (0.166, 0.032, 0.046)))
+    a, b = cord[:-1, :, None, :], cord[1:, :, None, :]
+    gap = np.maximum(lo - np.maximum(a, b), np.minimum(a, b) - hi)
+    return gap.max(axis=-1).min() - REIN_RADIUS - LINE_OVERLAP
 
 
 @wp.kernel
@@ -83,21 +129,25 @@ def _lines(
     scales: wp.array[wp.vec3],
 ):
     i, j = wp.tid()
-    slot = i if i < 4 else i - 2
-    b = wp.transform_point(poses[sled], anchors[slot])
-    a = wp.transform_point(poses[dogs[slot]], HARNESS)
-    d = wp.length(a - b)
-    b = wp.transform_point(poses[sled], tow_points[i])
-    radius = float(0.009)
-    sag = wp.sqrt(wp.max(0.0, 0.375 * d * (rest[slot] - d)))
-    if i >= 4:
-        a = wp.transform_point(poses[wrist], REIN_GRIP)
-        sag = REIN_SAG
+    if i < 4:
+        # The four load-bearing traces still use their physical anchor distances.
+        a = wp.transform_point(poses[dogs[i]], HARNESS)
+        d = wp.length(a - wp.transform_point(poses[sled], anchors[i]))
+        b = wp.transform_point(poses[sled], tow_points[i])
+        radius = float(0.009)
+        sag = wp.sqrt(wp.max(0.0, 0.375 * d * (rest[i] - d)))
+        bend = wp.vec3(0.0, 0.0, -sag)
+    else:
+        # Each rein shares the lead dog's existing tow anchor.
+        lane = i - 4
+        a = wp.transform_point(poses[wrist], _rein_eye(lane))
+        b = wp.transform_point(poses[dogs[lane]], HARNESS)
         radius = REIN_RADIUS
+        bend = _rein_bend(a, b, poses[sled], poses[dogs[2 + lane]], lane)
     t0 = float(j) / float(segments)
     t1 = float(j + 1) / float(segments)
-    p = wp.lerp(a, b, t0) - wp.vec3(0.0, 0.0, 4.0 * sag * t0 * (1.0 - t0))
-    q = wp.lerp(a, b, t1) - wp.vec3(0.0, 0.0, 4.0 * sag * t1 * (1.0 - t1))
+    p = wp.lerp(a, b, t0) + 4.0 * t0 * (1.0 - t0) * bend
+    q = wp.lerp(a, b, t1) + 4.0 * t1 * (1.0 - t1) * bend
     idx = i * segments + j
     xf[idx] = wp.transform((p + q) * 0.5, wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.normalize(q - p)))
     scales[idx] = wp.vec3(radius, radius, 0.5 * wp.length(q - p) + LINE_OVERLAP)
@@ -119,6 +169,23 @@ def _ruts(
         y += -0.034 if i % 2 == 0 else 0.034
         p = wp.transform_point(poses[sled], wp.vec3(-0.79, y, 0.0))
         points[i] = wp.vec3(p[0], p[1], sample_snow(profile, p[0]) + 0.001)
+
+
+@wp.kernel
+def _pile_snow(edges: wp.array[wp.vec3], ridges: wp.array[wp.vec3]):
+    # Push loose snow outwards from both edges of each runner. Vary the
+    # ridge by position so repeated samples stay coincident at rest.
+    i = wp.tid()
+    p = edges[i]
+    outward = wp.normalize(p - edges[i ^ 1])
+    phase = 45.0 * p[0] + 9.0 * p[1]
+    variation = 0.65 * wp.sin(1.18 * phase) + 0.35 * wp.sin(0.47 * phase)
+    up = wp.vec3(0.0, 0.0, 1.0)
+    crest = 0.013 + 0.004 * variation
+    ridges[4 * i] = p
+    ridges[4 * i + 1] = p + outward * 0.008 + up * crest
+    ridges[4 * i + 2] = p + outward * 0.017 + up * (0.8 * crest)
+    ridges[4 * i + 3] = p + outward * (0.041 + 0.006 * variation) - up * 0.002
 
 
 @wp.kernel
@@ -241,12 +308,10 @@ class Decorations:
             for (side, end), body in sim.bells.items():
                 name = f"bell_{side}_{end}"
                 self.artwork.append((name, body, parts[name]))
-            for end in points[4:]:
-                self._rod(sim.sled, end - (0.0, 0.0, 0.04), end, 0.012, GOLD)
-                self._add(BALL, sim.sled, end, 0.022, GOLD)
         else:
             self._sleigh(sim.sled)
-        self._lashings(points[:4])
+        self._lashings(points)
+        self._rein_handle(sim.rider.bodies["left_wrist_yaw_link"])
         self.tow_points = wp.array(points, dtype=wp.vec3)
         self._gifts()
         for i, dog in enumerate(sim.dogs):
@@ -276,9 +341,10 @@ class Decorations:
         self.props.clear()
         self.ready = False
         self.segments = LINE_SEGMENTS
-        self.line_xf = wp.empty(6 * self.segments, dtype=wp.transform)
-        self.line_scale = wp.empty(6 * self.segments, dtype=wp.vec3)
-        colors = [TOW_ROPE] * 4 + [(0.16, 0.03, 0.008)] * 2
+        colors = [TOW_ROPE] * 4 + [(0.32, 0.018, 0.009)] * 2
+        self.line_count = len(colors)
+        self.line_xf = wp.empty(self.line_count * self.segments, dtype=wp.transform)
+        self.line_scale = wp.empty(self.line_count * self.segments, dtype=wp.vec3)
         self.line_colors = wp.array(np.repeat(colors, self.segments, axis=0), dtype=wp.vec3)
         self._cloth_materials(sim)
         # One pair of track sections every two simulation frames.
@@ -288,6 +354,12 @@ class Decorations:
         self.rut_normals = wp.full(len(self.ruts), wp.vec3(0.0, 0.0, 1.0), dtype=wp.vec3)
         quads = 2 * np.arange(2 * sections)[:, None] + np.array([0, 4, 5, 0, 5, 1])
         self.rut_faces = wp.array(quads.ravel(), dtype=int)
+        self.ridges = wp.empty(4 * len(self.ruts), dtype=wp.vec3)
+        # Four edges per section. Reverse the inner winding on the negative Y sides.
+        start = 4 * np.arange(4 * sections)[:, None] + np.arange(3)
+        faces = start[:, :, None] + np.array([0, 16, 17, 0, 17, 1])
+        faces[::2] = faces[::2, :, ::-1]
+        self.ridge_faces = wp.array(faces.ravel(), dtype=int)
         rng = np.random.default_rng(57)
         self.seeds = wp.array(rng.uniform((-6, -6, 0), (42, 12, 4), (2940, 3)), dtype=wp.vec3)
         self.flakes = wp.empty_like(self.seeds)
@@ -316,6 +388,34 @@ class Decorations:
         length = np.linalg.norm(b - a)
         rot = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*((b - a) / length)))
         self._add(ROD, owner, 0.5 * (a + b), (r, r, 0.5 * length), color, rot)
+
+    def _rein_handle(self, wrist):
+        # Keep all fittings in the existing wrist batch, with no extra bodies.
+        x, y, _ = GRIP_CENTER
+        leather = (0.23, 0.076, 0.032)
+        self._add(ROD, wrist, (x, y, 0.0), (GRIP_RADIUS, GRIP_RADIUS, 0.048), leather)
+        for side in (-1, 1):
+            self._add(ROD, wrist, (x, y, side * 0.050), (0.027, 0.027, 0.006), GOLD)
+            self._add(ROD, wrist, (x, y, side * 0.050), (0.0275, 0.0275, 0.002), RED)
+        self._add(BALL, wrist, (x, y, 0.056), (0.020, 0.020, 0.005), RED)
+        self._add(BALL, wrist, (x, y, 0.060), (0.008, 0.008, 0.003), GOLD)
+
+        # A 24 mm tongue projects through the 31 mm gap between the two fingers.
+        root = 0.016
+        length = GRIP_TIP - root - 0.005  # Bury the leather end inside the brass cap.
+        self._add(BOX, wrist, (x + root + length / 2, y, 0.0), (length / 2, 0.016, 0.012), leather)
+        self._add(BOX, wrist, (x + GRIP_TIP - 0.005, y, 0.0), (0.005, 0.019, 0.013), GOLD)
+        self._add(BOX, wrist, (x + GRIP_TIP - 0.005, y, 0.0), (0.002, 0.0195, 0.0135), RED)
+
+        # Both eyes sit on the front face, with the reins leaving their outer edges.
+        angles = np.linspace(0.0, 2.0 * np.pi, 21)
+        ring = EYE_RADIUS * np.column_stack((np.cos(angles) - 1.0, np.zeros_like(angles), np.sin(angles)))
+        for lane in (0, 1):
+            eye = np.asarray(_rein_eye(lane))
+            for a, b in pairwise(eye + ring):
+                self._rod(wrist, a, b, 0.0025, GOLD)
+                self._add(BALL, wrist, a, 0.0025, GOLD)
+            self._add(BALL, wrist, eye, 0.007, GOLD)
 
     def _lashings(self, ends):
         # Wind three turns around the crossbar. Only the visible ends of the
@@ -619,13 +719,21 @@ class Decorations:
             self.ruts,
             self.rut_faces,
             normals=self.rut_normals,
-            color=(0.49, 0.64, 0.79),
+            color=(0.23, 0.36, 0.51),
+            dynamic=True,
+        )
+        wp.launch(_pile_snow, dim=len(self.ruts), inputs=[self.ruts], outputs=[self.ridges])
+        viewer.log_mesh(
+            "/christmas/runner_ridges",
+            self.ridges,
+            self.ridge_faces,
+            color=(0.91, 0.96, 1.0),
             dynamic=True,
         )
         self.ready = True
         wp.launch(
             _lines,
-            dim=(6, self.segments),
+            dim=(self.line_count, self.segments),
             inputs=[
                 state.body_q,
                 sim.team.dogs,

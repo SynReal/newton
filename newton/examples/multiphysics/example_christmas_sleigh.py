@@ -13,7 +13,7 @@ C toggles the camera and P replays the ride.
 Success criteria:
 - All four Go2s push off, briefly go airborne and land on their front feet during the run.
 - They pull the sleigh downhill and stop on the flat.
-- The seated G1 cheers with its right hand and keeps both reins clear of its left sleeve.
+- The seated G1 cheers with its right hand and keeps both reins clear of its left hand and sleeve.
 - The free cloth belt stays around the waist as G1 moves.
 - All sixteen feet leave impressions on the snow.
 - The sack stays attached at its base and the parcels move freely inside it.
@@ -26,10 +26,12 @@ Runs:
 - `python -m newton.examples christmas_sleigh`
 """
 
+from functools import cache
 from pathlib import Path
 
 import numpy as np
 import warp as wp
+from scipy.interpolate import PchipInterpolator
 
 import newton
 import newton.examples
@@ -40,17 +42,41 @@ from newton.examples.multiphysics.christmas.scene import Simulation
 from newton.examples.multiphysics.christmas.sled import BELL_PIVOTS, LANTERN_PIVOTS, RIBBON_PIVOTS
 from newton.examples.multiphysics.christmas.snowballs import Snowballs
 
+RIDER_VIEW_START = 5.0
+RIDER_VIEW_END = RIDER_VIEW_START + 5.0
+RIDER_FOV = 70.0
 
-def _camera(viewer, pos, t, *, show_pendants):
+
+def _rider_gaze(t):
+    # Look up from the grip, glance left at the chalets, then settle on the team.
+    elapsed = t - RIDER_VIEW_START
+    lift = np.clip((elapsed - 0.20) / 2.80, 0.0, 1.0)
+    glance = np.clip(np.minimum((elapsed - 1.10) / 1.30, (4.15 - elapsed) / 1.20), 0.0, 1.0)
+    return lift * lift * (3.0 - 2.0 * lift), glance * glance * (3.0 - 2.0 * glance)
+
+
+def _rider_view(t, torso, dogs):
+    # G1's head is fixed to its torso. Keep the eye just in front of the visor.
+    rotation = wp.quat(*torso[3:])
+    eye = torso[:3] + np.asarray(wp.quat_rotate(rotation, wp.vec3(0.087, 0.0, 0.443)))
+    dx, dy = dogs[:, :2].mean(axis=0) - eye[:2]
+    lift, glance = _rider_gaze(t)
+    pitch = -30.0 + 10.5 * lift + 11.5 * glance
+    yaw = np.rad2deg(np.arctan2(dy, dx)) + 2.5 * (1.0 - lift) + 22.0 * glance
+    return eye, pitch, yaw
+
+
+@cache
+def _camera_path(*, show_pendants):
     # Time, focus along the convoy, focus height, range, bearing and elevation.
     if show_pendants:
-        # Follow the near hook for two swings, then lift to the rider.
+        # Ease in behind the sleigh, drift past two swings and rise to the wave.
         tracking = [
-            (7.9, 1.58, 0.50, 4.72, -111, 12),
-            (9.0, -0.45, 0.31, 1.77, -129, 4),
+            (7.95, 1.58, 0.50, 4.72, -115, 12),
+            (9.20, -0.45, 0.31, 1.77, -129, 4),
             (10.55, -0.69, 0.29, 1.61, -115, 6),
-            (11.55, -0.04, 1.01, 1.46, -91, 10),
-            (12.45, 0.23, 0.91, 2.10, -41, 6),
+            (11.65, -0.04, 1.01, 1.46, -91, 10),
+            (12.85, 0.23, 0.94, 2.03, -41, 6),
         ]
     else:
         tracking = [
@@ -61,33 +87,43 @@ def _camera(viewer, pos, t, *, show_pendants):
         ]
     shots = [
         (0.0, 1.90, 0.45, 4.35, -43, 17),
-        (1.6, 0.22, 0.91, 1.9, -35, 8),
-        (2.1, 0.26, 0.87, 2.05, -40, 9),
-        (3.8, 1.73, 0.50, 4.50, -56, 14),
-        # Track the gallop broadside with the feet and antlers in frame.
-        (5.0, 2.86, 0.32, 2.46, -53, 14),
+        (0.35, 1.82, 0.47, 4.23, -42, 16.5),
+        (1.45, 0.22, 0.91, 1.90, -35, 8),
+        (2.35, 0.31, 0.87, 2.09, -41, 9),
+        # Accelerate out of the wave and sweep alongside the gallop.
+        (3.65, 1.73, 0.50, 4.50, -51, 14),
+        (4.85, 2.86, 0.32, 2.46, -55, 14),
+        (5.55, 2.79, 0.31, 2.43, -63, 13),
         (6.45, 2.56, 0.30, 2.37, -98, 12),
-        (7.03, 2.15, 0.16, 2.21, -122, 31),
+        (7.10, 2.15, 0.16, 2.21, -122, 31),
         *tracking,
-        (13.4, 0.20, 0.91, 1.86, -33, 5),
-        (14.9, 2.91, 0.36, 2.67, -39, 7),
-        (15.9, 1.64, 0.55, 4.32, -77, 8),
-        (16.9, 0.20, 0.73, 2.37, -58, 10),
-        (18.7, 1.75, 0.48, 4.43, -48, 16),
-        (20.6, 1.83, 0.52, 4.60, -42, 11),
-        (22.0, 0.15, 0.87, 2.32, -29, 7),
-        (23.7, 0.19, 0.86, 2.38, -38, 8),
-        (25.1, 2.48, 0.41, 3.65, -53, 15),
-        (26.4, 2.92, 0.35, 2.87, -61, 9),
-        (28.8, 2.85, 0.37, 2.89, -46, 8),
-        (30.6, 0.20, 0.90, 2.27, -32, 9),
-        (31.65, 0.18, 0.91, 2.28, -37, 9),
-        (34.0, 1.90, 0.48, 4.52, -46, 15),
+        (13.80, 0.26, 0.91, 1.90, -33, 5),
+        # Overtake the rider once, then widen with the braking team.
+        (15.25, 2.91, 0.36, 2.67, -43, 7),
+        (16.10, 2.80, 0.37, 2.82, -56, 8),
+        (17.65, 1.64, 0.51, 4.32, -77, 12),
+        (19.60, 1.78, 0.50, 4.57, -49, 15),
+        (20.55, 1.80, 0.52, 4.49, -42, 11),
+        # Slow arcs over the cheer and paw taps, then settle on the whole team.
+        (21.95, 0.15, 0.87, 2.32, -29, 7),
+        (23.55, 0.22, 0.86, 2.40, -38, 8),
+        (25.00, 2.48, 0.41, 3.65, -53, 15),
+        (26.20, 2.92, 0.35, 2.87, -61, 9),
+        (28.65, 2.85, 0.37, 2.89, -46, 8),
+        (30.35, 0.20, 0.90, 2.27, -32, 9),
+        (31.75, 0.24, 0.88, 2.35, -37, 10),
+        (33.65, 1.79, 0.51, 4.37, -45, 14.5),
+        (34.65, 1.90, 0.48, 4.52, -46, 15),
+        (35.00, 1.90, 0.48, 4.52, -46, 15),
     ]
-    index = np.searchsorted([s[0] for s in shots[1:-1]], t)
-    a, b = shots[index], shots[index + 1]
-    u = min(1.0, (t - a[0]) / (b[0] - a[0]))
-    _, x, z, d, az, el = np.asarray(a) + (np.asarray(b) - a) * u * u * (3.0 - 2.0 * u)
+    # Carry velocity through passing shots without overshooting close-ups.
+    keys = np.asarray(shots)
+    return PchipInterpolator(keys[:, 0], keys[:, 1:])
+
+
+def _camera(viewer, pos, t, *, show_pendants):
+    path = _camera_path(show_pendants=show_pendants)
+    x, z, d, az, el = path(np.clip(t, path.x[0], path.x[-1]))
     yaw = trail(course(t)[0])[2]
     center = np.array([pos[0] + x * np.cos(yaw), pos[1] + x * np.sin(yaw), z])
     center[2] += snow_height(center[0])
@@ -105,6 +141,7 @@ class Example:
         self.viewer = viewer
         self.frame_dt = 1.0 / FPS
         self.follow = not args.free_camera
+        self._saved_fov = None
         self.camera_key = self.replay_key = self.throw_key = False
         self.throw_tap = False
         self.visible = not isinstance(viewer, newton.viewer.ViewerNull)
@@ -191,6 +228,26 @@ class Example:
         if self.visible:
             self.decor.record_runners(self.frame)
 
+    def _update_camera(self):
+        sim = self.sim
+        camera = getattr(self.viewer, "camera", None)
+        if self.follow and RIDER_VIEW_START <= self.sim_time < RIDER_VIEW_END:
+            body = self.state_0.body_q.numpy()
+            torso = body[sim.rider.bodies["torso_link"]]
+            eye, pitch, yaw = _rider_view(self.sim_time, torso, body[sim.dogs])
+            if hasattr(camera, "fov"):
+                if self._saved_fov is None:
+                    self._saved_fov = camera.fov
+                camera.fov = RIDER_FOV
+            self.viewer.set_camera(wp.vec3(*eye), float(pitch), float(yaw))
+            return
+        if self._saved_fov is not None:
+            camera.fov = self._saved_fov
+            self._saved_fov = None
+        if self.follow:
+            p = self.state_0.body_q[sim.sled : sim.sled + 1].numpy()[0]
+            _camera(self.viewer, p, self.sim_time, show_pendants=sim.show_sled_asset)
+
     def render(self):
         self.viewer.begin_frame(self.sim_time)
         if self.visible:
@@ -198,9 +255,7 @@ class Example:
             if camera and not self.camera_key:
                 self.follow = not self.follow
             self.camera_key = camera
-            if self.follow:
-                p = self.state_0.body_q[self.sim.sled : self.sim.sled + 1].numpy()[0]
-                _camera(self.viewer, p, self.sim_time, show_pendants=self.sim.show_sled_asset)
+            self._update_camera()
             self.viewer.log_state(self.state_0)
             self.decor.draw(self.sim_time)
             self.viewer.log_contacts(self.contacts, self.state_0, observables=self.sim.observables)
@@ -334,9 +389,9 @@ class Example:
             self.wave_height = max(self.wave_height, right)
         if 21.0 <= self.sim_time <= 24.0:
             self.cheer_height = max(self.cheer_height, right)
-            hand = body[sim.rider.bodies["left_wrist_yaw_link"]]
-            cuff = cloth[sim.costume.cuffs[0]]
-            assert rein_clearance(sled, hand, cuff, bool(sim.lanterns)) > 0.0, "Reins crossed the left cuff"
+        hand = body[sim.rider.bodies["left_wrist_yaw_link"]]
+        cuff = cloth[sim.costume.cuffs[0]]
+        assert rein_clearance(sled, dogs, hand, cuff) > 0.0, "Reins crossed the left hand or cuff"
 
     def test_final(self):
         """Check the wave, actual traction, turn and stop as their phases finish."""

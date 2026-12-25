@@ -15,9 +15,10 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 import newton
+import newton.examples
 import newton.usd
 
-SANTA_ASSETS = Path(__file__).resolve().parents[4] / "santa_assets"
+SANTA_ASSETS = Path(newton.examples.get_source_directory()) / "santa_assets"
 SLED_PATH = SANTA_ASSETS / "Sled/Sled.usd"
 # Seven parcels packed inside the sack, then three distinct wrappings at the opening.
 GIFT_PATHS = tuple(SANTA_ASSETS / f"gift/gift_{n:02d}/gift_{n:02d}.usd" for n in (2, 5, 9, 10, 1, 7, 8, 4, 11, 3))
@@ -292,12 +293,9 @@ def load_sled():
 
 
 def tow_points(anchors):
-    # Four traces on the forward crossbar and two reins on the brass fittings above the rolled dash.
-    points = anchors[[0, 1, 2, 3, 2, 3]]
-    points[:4, 0] = np.interp(1.578, _RUNNER_X, _FITTED_RUNNER_X)
-    points[:4, 2] = 0.709 * _RUNNER_HEIGHT
-    points[2:4, 1] = (0.58 * _RUNNER_WIDTH, -0.58 * _RUNNER_WIDTH)
-    points[4:, 0] = np.interp(1.143, _HULL_X, _FITTED_X)
-    points[4:, 1] = (0.395, -0.395)
-    points[4:, 2] = np.interp(1.219, _HULL_Z, _FITTED_Z) + 0.03
+    # Only the four load-bearing traces attach to the forward crossbar.
+    points = anchors.copy()
+    points[:, 0] = np.interp(1.578, _RUNNER_X, _FITTED_RUNNER_X)
+    points[:, 2] = 0.709 * _RUNNER_HEIGHT
+    points[2:, 1] = (0.58 * _RUNNER_WIDTH, -0.58 * _RUNNER_WIDTH)
     return points
